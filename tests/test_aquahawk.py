@@ -1,5 +1,6 @@
 """Offline compatibility tests for the AquaHawk integration."""
 
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 import warnings
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aquahawk_client import AquaHawkClient, AuthenticationError
@@ -18,6 +20,7 @@ from homeassistant.helpers.aiohttp_client import (
     async_create_clientsession,
     async_get_clientsession,
 )
+from homeassistant.util import dt as dt_util
 
 from custom_components.aquahawk import async_setup_entry, async_unload_entry
 from custom_components.aquahawk.config_flow import (
@@ -159,6 +162,55 @@ class _ListLogHandler(logging.Handler):
         self.messages.append(self.format(record))
 
 
+def _make_water_use(gallons: float) -> Dict[str, Any]:
+    """Build a WaterUsage JSON dict with the requested gallons."""
+    water_use = json.loads(
+        json.dumps(SAMPLE_USAGE_PAYLOAD["timeseries"][0]["waterUse"])
+    )
+    water_use["gallons"] = gallons
+    return water_use
+
+
+def _make_timeseries_entry(
+    start_time: str,
+    end_time: str,
+    timezone_name: str = "UTC",
+    gallons: Optional[float] = None,
+    interval: str = "1 day",
+) -> Dict[str, Any]:
+    """Build a Timesery JSON dict."""
+    return {
+        "interval": interval,
+        "timezone": timezone_name,
+        "timestamp": start_time,
+        "startTime": start_time,
+        "endTime": end_time,
+        "msec": 86400000,
+        "waterUse": _make_water_use(gallons) if gallons is not None else None,
+    }
+
+
+def _make_usage(
+    timeseries: List[Dict[str, Any]],
+    success: bool = True,
+    message: str = "",
+) -> Usage:
+    """Build an AquaHawk Usage instance from raw timeseries dicts."""
+    payload = {
+        "success": success,
+        "message": message,
+        "total": len(timeseries),
+        "firstTime": (
+            timeseries[0]["startTime"] if timeseries else "2026-01-01T00:00:00+00:00"
+        ),
+        "lastTime": (
+            timeseries[-1]["endTime"] if timeseries else "2026-01-02T00:00:00+00:00"
+        ),
+        "timeseries": timeseries,
+    }
+    return Usage.from_json(json.dumps(payload))
+
+
 class TestAquaHawkIntegration(unittest.IsolatedAsyncioTestCase):
     """Offline tests verifying AquaHawk integration and client compatibility."""
 
@@ -173,7 +225,7 @@ class TestAquaHawkIntegration(unittest.IsolatedAsyncioTestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["domain"], DOMAIN)
         self.assertEqual(manifest["requirements"], ["aquahawk-client==0.0.6"])
-        self.assertEqual(manifest["version"], "0.0.17")
+        self.assertEqual(manifest["version"], "0.0.18")
 
     async def test_sensor_updates_with_real_aquahawk_client(self) -> None:
         """Exercise AquaHawkClient 0.0.6 end-to-end with AquaHawkSensor offline."""
@@ -199,11 +251,16 @@ class TestAquaHawkIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(today_sensor.state_class, SensorStateClass.TOTAL_INCREASING)
         self.assertEqual(today_sensor.device_class, SensorDeviceClass.WATER)
 
-        await today_sensor.async_update()
+        with patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        ):
+            await today_sensor.async_update()
         await year_sensor.async_update()
 
         self.assertTrue(today_sensor.available)
         self.assertEqual(today_sensor.native_value, 42.5)
+        self.assertIsNone(today_sensor.extra_state_attributes)
         self.assertTrue(year_sensor.available)
         self.assertEqual(year_sensor.native_value, 42.5)
         self.assertIn(("POST", "/login"), fake_session.requests)
@@ -233,16 +290,16 @@ class TestAquaHawkIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sensor.available)
 
     async def test_sensor_handles_missing_water_use(self) -> None:
-        """Verify sensor marks itself unavailable when water_use is absent."""
+        """Verify yearly sensor marks itself unavailable when water_use is absent."""
         empty_payload = json.loads(json.dumps(SAMPLE_USAGE_PAYLOAD))
         empty_payload["timeseries"][0]["waterUse"] = None
         usage = Usage.from_json(json.dumps(empty_payload))
 
         client = MagicMock(spec=AquaHawkClient)
         client.account_number = "12345"
-        client.get_usage_today = AsyncMock(return_value=usage)
+        client.get_usage_this_year = AsyncMock(return_value=usage)
 
-        sensor = AquaHawkSensor(client, Period.PERIOD_TODAY)
+        sensor = AquaHawkSensor(client, Period.PERIOD_THIS_YEAR)
         await sensor.async_update()
         self.assertFalse(sensor.available)
 
@@ -615,3 +672,519 @@ class TestAquaHawkConfigFlow(unittest.IsolatedAsyncioTestCase):
         for session in sessions:
             self.assertIn(("POST", "/login"), session.requests)
             self.assertTrue(session.detached)
+
+
+class TestAquaHawkDailyPendingBehavior(unittest.IsolatedAsyncioTestCase):
+    """Regression tests for daily pending state, timezone matching, and failure handling."""
+
+    @staticmethod
+    def _make_sensor(
+        period: Period = Period.PERIOD_TODAY,
+        account_number: str = "12345",
+        hass_tz: Optional[str] = None,
+    ) -> Tuple[AquaHawkSensor, MagicMock]:
+        client = MagicMock(spec=AquaHawkClient)
+        client.account_number = account_number
+        client.username = "secret-user"
+        client.password = "secret-pass"
+        sensor = AquaHawkSensor(client, period)
+        if hass_tz is not None:
+            hass = MagicMock()
+            hass.config = MagicMock()
+            hass.config.time_zone = hass_tz
+            sensor.hass = hass
+        return sensor, client
+
+    async def test_daily_pending_after_midnight_empty_yesterday_or_null_water_use(
+        self,
+    ) -> None:
+        """Daily sensor after midnight stays available with native_value None and waiting status."""
+        yesterday_entry = _make_timeseries_entry(
+            "2026-04-05T04:00:00+00:00",
+            "2026-04-06T04:00:00+00:00",
+            timezone_name="US/Eastern",
+            gallons=42.5,
+        )
+        today_null_entry = _make_timeseries_entry(
+            "2026-04-06T04:00:00+00:00",
+            "2026-04-07T04:00:00+00:00",
+            timezone_name="US/Eastern",
+            gallons=None,
+        )
+        cases = [
+            ("empty_timeseries", _make_usage([])),
+            ("yesterday_only", _make_usage([yesterday_entry])),
+            ("null_water_use", _make_usage([yesterday_entry, today_null_entry])),
+        ]
+
+        for label, post_midnight_usage in cases:
+            with self.subTest(case=label):
+                sensor, client = self._make_sensor(Period.PERIOD_TODAY)
+                # First populate yesterday's reading before midnight to ensure no stale value persists.
+                client.get_usage_today = AsyncMock(
+                    return_value=_make_usage([yesterday_entry])
+                )
+                with patch(
+                    "homeassistant.util.dt.utcnow",
+                    return_value=datetime(2026, 4, 6, 3, 55, tzinfo=timezone.utc),
+                ):
+                    await sensor.async_update()
+                self.assertTrue(sensor.available)
+                self.assertEqual(sensor.native_value, 42.5)
+                self.assertIsNone(sensor.extra_state_attributes)
+
+                # Roll past midnight in US/Eastern (2026-04-06 00:15 EDT = 04:15 UTC).
+                client.get_usage_today = AsyncMock(return_value=post_midnight_usage)
+                with patch(
+                    "homeassistant.util.dt.utcnow",
+                    return_value=datetime(2026, 4, 6, 4, 15, tzinfo=timezone.utc),
+                ):
+                    await sensor.async_update()
+
+                self.assertTrue(sensor.available)
+                self.assertIsNone(sensor.native_value)
+                self.assertIsNone(sensor.state)
+                self.assertEqual(
+                    sensor.extra_state_attributes, {"status": "waiting_for_data"}
+                )
+
+    async def test_daily_uses_provider_local_date_west_and_east_of_utc(self) -> None:
+        """Daily matching converts start_time using provider timezone west and east of UTC."""
+        # West of UTC (US/Eastern EDT, UTC-4): 22:00 local on Apr 5 is 02:00 UTC on Apr 6.
+        sensor, client = self._make_sensor(Period.PERIOD_TODAY, hass_tz="UTC")
+        eastern_usage = _make_usage(
+            [
+                _make_timeseries_entry(
+                    "2026-04-04T04:00:00+00:00",
+                    "2026-04-05T04:00:00+00:00",
+                    timezone_name="US/Eastern",
+                    gallons=80.0,
+                ),
+                _make_timeseries_entry(
+                    "2026-04-05T04:00:00+00:00",
+                    "2026-04-06T04:00:00+00:00",
+                    timezone_name="US/Eastern",
+                    gallons=55.5,
+                ),
+                _make_timeseries_entry(
+                    "2026-04-06T04:00:00+00:00",
+                    "2026-04-07T04:00:00+00:00",
+                    timezone_name="US/Eastern",
+                    gallons=None,
+                ),
+            ]
+        )
+        client.get_usage_today = AsyncMock(return_value=eastern_usage)
+        with patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=datetime(2026, 4, 6, 2, 0, tzinfo=timezone.utc),
+        ):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 55.5)
+        self.assertIsNone(sensor.extra_state_attributes)
+
+        # East of UTC (Asia/Tokyo, UTC+9): 00:30 local on Apr 6 is 15:30 UTC on Apr 5.
+        tokyo_sensor, tokyo_client = self._make_sensor(
+            Period.PERIOD_TODAY, hass_tz="UTC"
+        )
+        tokyo_usage = _make_usage(
+            [
+                _make_timeseries_entry(
+                    "2026-04-04T15:00:00+00:00",
+                    "2026-04-05T15:00:00+00:00",
+                    timezone_name="Asia/Tokyo",
+                    gallons=10.0,
+                ),
+                _make_timeseries_entry(
+                    "2026-04-05T15:00:00+00:00",
+                    "2026-04-06T15:00:00+00:00",
+                    timezone_name="Asia/Tokyo",
+                    gallons=7.5,
+                ),
+            ]
+        )
+        tokyo_client.get_usage_today = AsyncMock(return_value=tokyo_usage)
+        with patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=datetime(2026, 4, 5, 15, 30, tzinfo=timezone.utc),
+        ):
+            await tokyo_sensor.async_update()
+        self.assertTrue(tokyo_sensor.available)
+        self.assertEqual(tokyo_sensor.native_value, 7.5)
+        self.assertIsNone(tokyo_sensor.extra_state_attributes)
+
+        # If Tokyo Apr 6 reading is absent, do not fall back to Apr 5.
+        tokyo_client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-04T15:00:00+00:00",
+                        "2026-04-05T15:00:00+00:00",
+                        timezone_name="Asia/Tokyo",
+                        gallons=10.0,
+                    )
+                ]
+            )
+        )
+        with patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=datetime(2026, 4, 5, 15, 30, tzinfo=timezone.utc),
+        ):
+            await tokyo_sensor.async_update()
+        self.assertTrue(tokyo_sensor.available)
+        self.assertIsNone(tokyo_sensor.native_value)
+        self.assertEqual(
+            tokyo_sensor.extra_state_attributes, {"status": "waiting_for_data"}
+        )
+
+    async def test_daily_falls_back_to_ha_local_timezone_and_handles_naive_utc(
+        self,
+    ) -> None:
+        """Missing/invalid entry timezone falls back to HA local timezone; naive start_time is UTC."""
+        for bad_tz in ("", "Invalid/Zone"):
+            with self.subTest(timezone=bad_tz):
+                sensor, client = self._make_sensor(
+                    Period.PERIOD_TODAY, hass_tz="America/Detroit"
+                )
+                # 2026-01-15 00:15 EST = 2026-01-15T05:15:00Z; naive start_time is UTC.
+                usage = _make_usage(
+                    [
+                        _make_timeseries_entry(
+                            "2026-01-14T05:00:00",
+                            "2026-01-15T05:00:00",
+                            timezone_name=bad_tz,
+                            gallons=99.0,
+                        ),
+                        _make_timeseries_entry(
+                            "2026-01-15T05:00:00",
+                            "2026-01-16T05:00:00",
+                            timezone_name=bad_tz,
+                            gallons=14.2,
+                        ),
+                    ]
+                )
+                client.get_usage_today = AsyncMock(return_value=usage)
+                with patch(
+                    "homeassistant.util.dt.utcnow",
+                    return_value=datetime(2026, 1, 15, 5, 15, tzinfo=timezone.utc),
+                ):
+                    await sensor.async_update()
+
+                self.assertTrue(sensor.available)
+                self.assertEqual(sensor.native_value, 14.2)
+                self.assertIsNone(sensor.extra_state_attributes)
+
+        # Without hass attached, fall back to dt_util default timezone.
+        previous_tz = dt_util.get_default_time_zone()
+        try:
+            dt_util.set_default_time_zone(ZoneInfo("America/Detroit"))
+            sensor, client = self._make_sensor(Period.PERIOD_TODAY, hass_tz=None)
+            client.get_usage_today = AsyncMock(
+                return_value=_make_usage(
+                    [
+                        _make_timeseries_entry(
+                            "2026-01-14T05:00:00+00:00",
+                            "2026-01-15T05:00:00+00:00",
+                            timezone_name="",
+                            gallons=33.0,
+                        )
+                    ]
+                )
+            )
+            with patch(
+                "homeassistant.util.dt.utcnow",
+                return_value=datetime(2026, 1, 15, 5, 15, tzinfo=timezone.utc),
+            ):
+                await sensor.async_update()
+
+            self.assertTrue(sensor.available)
+            self.assertIsNone(sensor.native_value)
+            self.assertEqual(
+                sensor.extra_state_attributes, {"status": "waiting_for_data"}
+            )
+        finally:
+            dt_util.set_default_time_zone(previous_tz)
+
+    async def test_daily_ignores_future_padding_entries(self) -> None:
+        """Future-dated padding buckets never mask today or satisfy a missing today."""
+        sensor, client = self._make_sensor(Period.PERIOD_TODAY)
+        now = datetime(2026, 4, 6, 14, 0, tzinfo=timezone.utc)
+
+        # Today populated + future padding with null water_use -> use today.
+        client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-05T04:00:00+00:00",
+                        "2026-04-06T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=88.0,
+                    ),
+                    _make_timeseries_entry(
+                        "2026-04-06T04:00:00+00:00",
+                        "2026-04-07T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=19.5,
+                    ),
+                    _make_timeseries_entry(
+                        "2026-04-07T04:00:00+00:00",
+                        "2026-04-08T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=None,
+                    ),
+                ]
+            )
+        )
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 19.5)
+        self.assertIsNone(sensor.extra_state_attributes)
+
+        # Today populated + future padding with non-null water_use -> still use today.
+        client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-06T04:00:00+00:00",
+                        "2026-04-07T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=19.5,
+                    ),
+                    _make_timeseries_entry(
+                        "2026-04-07T04:00:00+00:00",
+                        "2026-04-08T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=999.0,
+                    ),
+                ]
+            )
+        )
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 19.5)
+        self.assertIsNone(sensor.extra_state_attributes)
+
+        # Today null + future padding with non-null water_use -> stay pending.
+        client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-06T04:00:00+00:00",
+                        "2026-04-07T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=None,
+                    ),
+                    _make_timeseries_entry(
+                        "2026-04-07T04:00:00+00:00",
+                        "2026-04-08T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=999.0,
+                    ),
+                ]
+            )
+        )
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertIsNone(sensor.native_value)
+        self.assertEqual(sensor.extra_state_attributes, {"status": "waiting_for_data"})
+
+    async def test_daily_legitimate_zero_and_positive_readings_clear_pending(
+        self,
+    ) -> None:
+        """Both 0.0 and positive readings for today clear the pending status attribute."""
+        sensor, client = self._make_sensor(Period.PERIOD_TODAY)
+        now = datetime(2026, 4, 6, 5, 0, tzinfo=timezone.utc)
+
+        # Start pending after midnight.
+        client.get_usage_today = AsyncMock(return_value=_make_usage([]))
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertIsNone(sensor.native_value)
+        self.assertEqual(sensor.extra_state_attributes, {"status": "waiting_for_data"})
+
+        # Legitimate zero clears pending.
+        client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-06T04:00:00+00:00",
+                        "2026-04-07T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=0.0,
+                    )
+                ]
+            )
+        )
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 0.0)
+        self.assertEqual(sensor.state, 0.0)
+        self.assertIsNone(sensor.extra_state_attributes)
+
+        # Return to pending, then clear with positive reading.
+        client.get_usage_today = AsyncMock(return_value=_make_usage([]))
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertEqual(sensor.extra_state_attributes, {"status": "waiting_for_data"})
+
+        client.get_usage_today = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-04-06T04:00:00+00:00",
+                        "2026-04-07T04:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=12.75,
+                    )
+                ]
+            )
+        )
+        with patch("homeassistant.util.dt.utcnow", return_value=now):
+            await sensor.async_update()
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 12.75)
+        self.assertIsNone(sensor.extra_state_attributes)
+
+    async def test_failures_including_success_false_mark_unavailable_without_secret_leaks(
+        self,
+    ) -> None:
+        """API failures, success=False, None usage, and exceptions mark unavailable and leak no secrets."""
+        now = datetime(2026, 4, 6, 5, 0, tzinfo=timezone.utc)
+        today_entry = _make_timeseries_entry(
+            "2026-04-06T04:00:00+00:00",
+            "2026-04-07T04:00:00+00:00",
+            timezone_name="US/Eastern",
+            gallons=5.0,
+        )
+        failure_cases: List[Tuple[str, Any]] = [
+            ("none_usage", AsyncMock(return_value=None)),
+            (
+                "success_false_empty",
+                AsyncMock(return_value=_make_usage([], success=False)),
+            ),
+            (
+                "success_false_with_data",
+                AsyncMock(return_value=_make_usage([today_entry], success=False)),
+            ),
+            (
+                "auth_error",
+                AsyncMock(side_effect=AuthenticationError("bad secret-pass")),
+            ),
+            (
+                "runtime_error_with_secret",
+                AsyncMock(side_effect=RuntimeError("boom secret-pass secret-user")),
+            ),
+        ]
+
+        logger = logging.getLogger("custom_components.aquahawk.sensor")
+        for label, failing_mock in failure_cases:
+            with self.subTest(case=label):
+                sensor, client = self._make_sensor(Period.PERIOD_TODAY)
+                # Put sensor into pending state first to verify failure clears pending attribute.
+                client.get_usage_today = AsyncMock(return_value=_make_usage([]))
+                with patch("homeassistant.util.dt.utcnow", return_value=now):
+                    await sensor.async_update()
+                self.assertEqual(
+                    sensor.extra_state_attributes, {"status": "waiting_for_data"}
+                )
+
+                handler = _ListLogHandler()
+                old_level = logger.level
+                logger.setLevel(logging.DEBUG)
+                logger.addHandler(handler)
+                try:
+                    client.get_usage_today = failing_mock
+                    with patch("homeassistant.util.dt.utcnow", return_value=now):
+                        await sensor.async_update()
+                finally:
+                    logger.removeHandler(handler)
+                    logger.setLevel(old_level)
+
+                self.assertFalse(sensor.available)
+                self.assertIsNone(sensor.extra_state_attributes)
+                combined_logs = "\n".join(handler.messages)
+                self.assertNotIn("secret-pass", combined_logs)
+                self.assertNotIn("secret-user", combined_logs)
+
+    async def test_yearly_behavior_and_existing_ids_preserved(self) -> None:
+        """Yearly sensor preserves existing behavior and both sensors preserve unique_id/name."""
+        today_sensor, _ = self._make_sensor(Period.PERIOD_TODAY, account_number="98765")
+        year_sensor, year_client = self._make_sensor(
+            Period.PERIOD_THIS_YEAR, account_number="98765"
+        )
+
+        self.assertEqual(
+            today_sensor.unique_id, f"aquahawk-98765-{Period.PERIOD_TODAY}"
+        )
+        self.assertEqual(today_sensor.name, "AquaHawk Today (account: 98765)")
+        self.assertEqual(
+            year_sensor.unique_id, f"aquahawk-98765-{Period.PERIOD_THIS_YEAR}"
+        )
+        self.assertEqual(year_sensor.name, "AquaHawk Yearly (account: 98765)")
+
+        # Valid yearly reading works regardless of today's date.
+        year_client.get_usage_this_year = AsyncMock(
+            return_value=_make_usage(
+                [
+                    _make_timeseries_entry(
+                        "2026-01-01T05:00:00+00:00",
+                        "2027-01-01T05:00:00+00:00",
+                        timezone_name="US/Eastern",
+                        gallons=1234.5,
+                        interval="1 year",
+                    )
+                ]
+            )
+        )
+        await year_sensor.async_update()
+        self.assertTrue(year_sensor.available)
+        self.assertEqual(year_sensor.native_value, 1234.5)
+        self.assertIsNone(year_sensor.extra_state_attributes)
+
+        # Yearly sensor marks unavailable on empty timeseries, null water_use, success=False, None.
+        year_failures = [
+            ("empty_timeseries", _make_usage([])),
+            (
+                "null_water_use",
+                _make_usage(
+                    [
+                        _make_timeseries_entry(
+                            "2026-01-01T05:00:00+00:00",
+                            "2027-01-01T05:00:00+00:00",
+                            timezone_name="US/Eastern",
+                            gallons=None,
+                            interval="1 year",
+                        )
+                    ]
+                ),
+            ),
+            ("success_false_empty", _make_usage([], success=False)),
+            (
+                "success_false_with_data",
+                _make_usage(
+                    [
+                        _make_timeseries_entry(
+                            "2026-01-01T05:00:00+00:00",
+                            "2027-01-01T05:00:00+00:00",
+                            timezone_name="US/Eastern",
+                            gallons=1234.5,
+                            interval="1 year",
+                        )
+                    ],
+                    success=False,
+                ),
+            ),
+            ("none_usage", None),
+        ]
+        for label, bad_usage in year_failures:
+            with self.subTest(case=label):
+                year_client.get_usage_this_year = AsyncMock(return_value=bad_usage)
+                await year_sensor.async_update()
+                self.assertFalse(year_sensor.available)
+                self.assertIsNone(year_sensor.extra_state_attributes)
