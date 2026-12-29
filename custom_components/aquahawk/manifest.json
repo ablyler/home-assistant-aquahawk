@@ -7,6 +7,6 @@
   "documentation": "https://github.com/ablyler/home-assistant-aquahawk",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ablyler/home-assistant-aquahawk/issues",
-  "requirements": ["aquahawk-client==0.0.1"],
-  "version": "0.0.5"
+  "requirements": ["aquahawk-client==0.0.6"],
+  "version": "0.0.16"
 }

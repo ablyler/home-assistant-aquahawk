@@ -77,10 +77,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@v7
         with:
-          python-version: 3.11
+          python-version: "3.14"
       - name: Install pipenv
         env:
           PIPENV_VENV_IN_PROJECT: true
@@ -88,7 +88,28 @@ jobs:
           pip install pipenv
           pipenv install
       - name: Run Trunk Check
-        uses: trunk-io/trunk-action@v1
+        uses: trunk-io/trunk-action@v2.0.0
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install locked dependencies
+        env:
+          PIPENV_VENV_IN_PROJECT: true
+        run: |
+          pip install pipenv
+          pipenv install --dev --deploy
+      - name: Run tests
+        env:
+          PIPENV_VENV_IN_PROJECT: true
+        run: pipenv run pytest -v
 
   validate-hassfest:
     runs-on: ubuntu-latest
@@ -115,7 +136,7 @@ jobs:
 
   release:
     name: GitHub (Pre)Release
-    needs: [meta, lint, validate-hassfest, validate-hacs]
+    needs: [meta, lint, test, validate-hassfest, validate-hacs]
     if: >-
       needs.meta.outputs.is_release == 'true' ||
       needs.meta.outputs.is_prerelease == 'true'
@@ -131,7 +152,7 @@ jobs:
 
   tags:
     name: Update Release Tags
-    needs: [meta, lint, validate-hassfest, validate-hacs, release]
+    needs: [meta, lint, test, validate-hassfest, validate-hacs, release]
     if: needs.meta.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     permissions:

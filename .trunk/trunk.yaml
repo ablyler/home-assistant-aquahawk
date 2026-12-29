@@ -15,7 +15,7 @@ runtimes:
 lint:
   enabled:
     - checkov@3.2.352
-    - trivy@0.58.2
+    - trivy@0.77.0
     - hadolint@2.12.1-beta
     - markdownlint@0.43.0
     - actionlint@1.7.6

@@ -1,5 +1,6 @@
+habluetooth<10
 pytest
 pytest-asyncio
 pytest-aiohttp
-pytest-cov==4.1.0
-pytest-homeassistant-custom-component
+pytest-cov
+pytest-homeassistant-custom-component>=0.13.375
