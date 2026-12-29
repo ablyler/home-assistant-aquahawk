@@ -7,12 +7,11 @@ name = "pypi"
 aquahawk-client = "*"
 
 [dev-packages]
-habluetooth = "<10"
+homeassistant = ">=2026.12.4"
 pytest = "*"
 pytest-asyncio = "*"
 pytest-aiohttp = "*"
 pytest-cov = "*"
-pytest-homeassistant-custom-component = ">=0.13.375"
 
 [requires]
 python_version = "3.14"
