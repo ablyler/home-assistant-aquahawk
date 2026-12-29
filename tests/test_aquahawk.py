@@ -685,8 +685,6 @@ class TestAquaHawkDailyPendingBehavior(unittest.IsolatedAsyncioTestCase):
     ) -> Tuple[AquaHawkSensor, MagicMock]:
         client = MagicMock(spec=AquaHawkClient)
         client.account_number = account_number
-        client.username = "secret-user"
-        client.password = "secret-pass"
         sensor = AquaHawkSensor(client, period)
         if hass_tz is not None:
             hass = MagicMock()
