@@ -1,7 +1,9 @@
 {
   "config": {
     "error": {
-      "auth": "The authentication failed."
+      "auth": "The authentication failed.",
+      "cannot_connect": "Failed to connect to AquaHawk.",
+      "unknown": "Unexpected error."
     },
     "step": {
       "user": {
