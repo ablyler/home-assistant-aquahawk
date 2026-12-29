@@ -2,7 +2,7 @@
 // README at: https://github.com/devcontainers/templates/tree/main/src/python
 {
   "name": "Python 3",
-  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bullseye",
+  "image": "mcr.microsoft.com/devcontainers/python:3-3.14-bookworm",
   "features": {
     "ghcr.io/devcontainers-contrib/features/apt-packages:1": {
       "packages": ["direnv"]
@@ -34,7 +34,7 @@
   // "forwardPorts": [],
 
   // Use 'postCreateCommand' to run commands after the container is created.
-  "postCreateCommand": "YPIPENV_VENV_IN_PROJECT=1 pipenv install -d"
+  "postCreateCommand": "PIPENV_VENV_IN_PROJECT=1 pipenv install -d"
 
   // Configure tool-specific properties.
   // "customizations": {},
